@@ -1,0 +1,30 @@
+[package]
+name = "pbs-compat"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+aes-gcm = { workspace = true }
+anyhow = { workspace = true }
+async-trait = "0.1"
+bytes = { workspace = true }
+crc32fast = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rustls = "0.23"
+http = "1"
+http-body-util = "0.1"
+h2 = "0.4"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-rustls = { version = "0.27", features = ["http1"] }
+hyper-util = { version = "0.1", features = ["client", "client-legacy", "http1"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uuid = { workspace = true }
+zstd = { workspace = true }

@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/common",
+  "crates/pbs-compat",
+  "crates/win-platform",
+  "crates/agent-core",
+  "crates/agent-service",
+  "crates/agent-tray",
+  "crates/agent-cli",
+  "crates/pbs-recover",
+]
+
+[workspace.package]
+edition = "2021"
+license = "AGPL-3.0-or-later"
+authors = ["Codex"]
+
+[workspace.dependencies]
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+zstd = "0.13"

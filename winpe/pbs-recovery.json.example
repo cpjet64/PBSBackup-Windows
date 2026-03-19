@@ -1,0 +1,40 @@
+{
+  "repository": {
+    "url": "https://pbs.example.org:8007",
+    "datastore": "backups",
+    "namespace": "windows",
+    "token": "pbs-user!tokenid=secret",
+    "fingerprint": "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99"
+  },
+  "restore": {
+    "allow_unattended": false,
+    "require_bitlocker_unlock": true,
+    "offline_required": true,
+    "default_target_disk": 0,
+    "default_target_partition": 3,
+    "boot_repair": true
+  },
+  "drivers": {
+    "storage": [
+      "X:\\drivers\\storage"
+    ],
+    "network": [
+      "X:\\drivers\\network"
+    ]
+  },
+  "payload": {
+    "launcher": "X:\\payload\\launch.cmd",
+    "restore_tool": "X:\\payload\\pbs-recover.exe",
+    "plan_file": "X:\\payload\\restore-plan.json"
+  },
+  "runtime": {
+    "local_cache": {
+      "dir": "X:\\cache\\pbsbackup",
+      "max_bytes": 2147483648
+    },
+    "transfer_limits": {
+      "upload_bytes_per_sec": null,
+      "download_bytes_per_sec": null
+    }
+  }
+}
