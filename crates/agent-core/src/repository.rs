@@ -1,3 +1,4 @@
+pub use pbs_compat::ArchiveRecord;
 use pbs_compat::BackupObjectType;
 use serde::{Deserialize, Serialize};
 
@@ -8,13 +9,6 @@ use common::config::{JobRuntimeConfig, RepositoryConfig};
 pub enum ChunkUploadState {
     Uploaded,
     Reused,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ArchiveRecord {
-    pub filename: String,
-    pub object_type: BackupObjectType,
-    pub logical_size: u64,
 }
 
 pub trait ArchiveWriter: Send {
@@ -51,6 +45,11 @@ pub trait BackupSession: Send {
         size: u64,
     ) -> Result<Box<dyn ArchiveWriter>, BackupError>;
     fn finish(self: Box<Self>) -> Result<String, BackupError>;
+    /// Perform local teardown for an in-flight session.
+    ///
+    /// The current PBS adapter does not expose a remote abort RPC, so callers
+    /// should treat this as a best-effort cleanup hook rather than a cancel
+    /// command on the server.
     fn abort(self: Box<Self>) -> Result<(), BackupError>;
 }
 

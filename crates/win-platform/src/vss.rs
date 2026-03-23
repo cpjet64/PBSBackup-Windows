@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::PlatformError;
+use crate::error::{snapshot_not_implemented, PlatformError};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct VssSnapshotRequest {
@@ -24,10 +24,10 @@ pub struct VssSnapshotSet {
 impl VssSnapshotSet {
     pub fn create(request: VssSnapshotRequest) -> Result<Self, PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::SnapshotFailed(format!(
-                "VSS snapshot creation is not implemented yet for volumes: {}",
+            snapshot_not_implemented(format!(
+                "VSS snapshot creation for volumes: {}",
                 request.volumes.join(", ")
-            )))
+            ))
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }

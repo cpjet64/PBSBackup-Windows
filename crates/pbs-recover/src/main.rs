@@ -1,5 +1,6 @@
 use clap::Parser;
-use common::config::{AppError, SnapshotExportBundle, WinPeRecoveryConfig};
+use common::config::AppError;
+use recovery_spec::{SnapshotExportBundle, WinPeRecoveryConfig};
 use serde::Serialize;
 use std::fs;
 use std::io::{self, Write};
@@ -21,14 +22,17 @@ struct Cli {
 fn main() -> Result<(), AppError> {
     let cli = Cli::parse();
     let config = load_config(&cli.config)?;
-    config.validate_template()?;
+    config
+        .validate_template()
+        .map_err(|err| AppError::Validation(err.to_string()))?;
 
     let plan_path = cli
         .plan
         .clone()
         .unwrap_or_else(|| config.payload.plan_file.clone());
     let plan = load_plan(&plan_path)?;
-    plan.validate()?;
+    plan.validate()
+        .map_err(|err| AppError::Validation(err.to_string()))?;
 
     if cli.strict {
         validate_runtime_layout(&config)?;

@@ -1,7 +1,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::config::BackupJobConfig;
-use pbs_compat::{chunk_digest_plain, BackupObjectType};
+use pbs_compat::digest::chunk_digest_plain;
+use pbs_compat::protocol::BackupObjectType;
 
 use crate::{
     error::BackupError,
@@ -110,6 +111,7 @@ impl<P: PlatformProvider, R: RepositoryConnector> BackupEngine<P, R> {
             completed_bytes: 0,
             total_bytes: 0,
         });
+        self.platform.acquire_backup_privileges()?;
         let snapshot = self.platform.create_snapshot(&plan.selected_volumes)?;
         let mut session = self.repository.open_backup_session(
             &plan.snapshot,
@@ -153,25 +155,25 @@ impl<P: PlatformProvider, R: RepositoryConnector> BackupEngine<P, R> {
         });
         for archive in &plan.image_archives {
             let reader = snapshot.open_image_reader(&archive.volume.volume_id)?;
-            let (record, index, read, uploaded, reused) = backup_image(
+            let result = backup_image(
                 &archive.archive_name,
                 reader,
                 archive.chunk_size,
                 archive.size_bytes,
                 session.as_mut(),
             )?;
-            let index_bytes = index.to_bytes();
+            let index_bytes = result.index.to_bytes();
             manifest_files.push(FileInfo {
                 filename: archive.archive_name.clone(),
-                size: index.size,
+                size: result.index.size,
                 csum: hex_digest(&chunk_digest_plain(&index_bytes)),
                 crypt_mode: "none".to_string(),
             });
-            bytes_read += read;
-            bytes_uploaded += read;
-            uploaded_chunks += uploaded;
-            reused_chunks += reused;
-            archives.push(record);
+            bytes_read += result.bytes_read;
+            bytes_uploaded += result.bytes_read;
+            uploaded_chunks += result.uploaded_chunks;
+            reused_chunks += result.reused_chunks;
+            archives.push(result.record);
         }
 
         sink.emit(BackupProgressEvent {
@@ -182,24 +184,24 @@ impl<P: PlatformProvider, R: RepositoryConnector> BackupEngine<P, R> {
         });
         for archive in &plan.file_archives {
             let mut enumerator = snapshot.open_file_enumerator(&archive.volume.volume_id)?;
-            let (record, index, read, uploaded, reused) = backup_file_archive(
+            let result = backup_file_archive(
                 &archive.archive_name,
                 enumerator.as_mut(),
                 job.chunk_size,
                 session.as_mut(),
             )?;
-            let index_bytes = index.to_bytes();
+            let index_bytes = result.index.to_bytes();
             manifest_files.push(FileInfo {
                 filename: archive.archive_name.clone(),
-                size: index.size,
+                size: result.index.size,
                 csum: hex_digest(&chunk_digest_plain(&index_bytes)),
                 crypt_mode: "none".to_string(),
             });
-            bytes_read += read;
-            bytes_uploaded += read;
-            uploaded_chunks += uploaded;
-            reused_chunks += reused;
-            archives.push(record);
+            bytes_read += result.bytes_read;
+            bytes_uploaded += result.bytes_read;
+            uploaded_chunks += result.uploaded_chunks;
+            reused_chunks += result.reused_chunks;
+            archives.push(result.record);
         }
 
         if let Some(esp) = plan.esp_archive {

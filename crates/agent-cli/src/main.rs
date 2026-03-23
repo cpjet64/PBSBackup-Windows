@@ -1,17 +1,19 @@
 use agent_core::{
-    adapters::{pbs::PbsRepositoryAdapter, windows::WindowsPlatformAdapter},
+    adapters::{pbs::BlockingPbsRepositoryAdapter, windows::WindowsPlatformAdapter},
     BackupEngine, NullProgressSink,
 };
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use common::config::{
-    portable_file_name, AppError, InventoryItem, RestorePlan, SnapshotExportBundle,
-    SnapshotManifest, SnapshotRecord, SnapshotSummary, WinPeRecoveryConfig,
-    SNAPSHOT_BUNDLE_SCHEMA_VERSION,
-};
+use common::config::{portable_file_name, AppError};
+use pbs_compat::digest::chunk_digest_plain;
+use pbs_compat::index::{DynamicIndex, DynamicIndexEntry, FixedIndex};
 use pbs_compat::{
-    backup_endpoint, chunk_digest_plain, protocol_name, reader_endpoint, snapshot_path, Blob,
-    BlobCodec, BlobCompression, BlobEncryption, DynamicIndex, DynamicIndexEntry, FixedIndex,
+    protocol::{backup_endpoint, protocol_name, reader_endpoint, snapshot_path},
+    Blob, BlobCodec, BlobCompression, BlobEncryption,
+};
+use recovery_spec::{
+    InventoryItem, RestorePlan, SnapshotExportBundle, SnapshotManifest, SnapshotRecord,
+    SnapshotSummary, WinPeRecoveryConfig, SNAPSHOT_BUNDLE_SCHEMA_VERSION,
 };
 use std::{
     env, fs,
@@ -61,30 +63,34 @@ enum Command {
     },
 }
 
-fn sample_job() -> common::config::BackupJobConfig {
+fn repository_adapter() -> BlockingPbsRepositoryAdapter {
+    if env::var("PBS_RUN_REAL_BACKUP").ok().as_deref() == Some("1") {
+        BlockingPbsRepositoryAdapter::live()
+    } else {
+        BlockingPbsRepositoryAdapter::default()
+    }
+}
+
+fn sample_repository() -> common::config::RepositoryConfig {
+    common::config::RepositoryConfig {
+        server: "pbs.example.local".to_string(),
+        datastore: "windows".to_string(),
+        namespace: Some("prod".to_string()),
+        auth_id: "agent@pbs!windows".to_string(),
+        fingerprint_sha256: None,
+    }
+}
+
+fn sample_backup_job() -> common::config::BackupJobConfig {
     common::config::BackupJobConfig {
         name: "default".to_string(),
-        repository: common::config::RepositoryConfig {
-            server: "pbs.example.local".to_string(),
-            datastore: "windows".to_string(),
-            namespace: Some("prod".to_string()),
-            auth_id: "agent@pbs!windows".to_string(),
-            fingerprint_sha256: None,
-        },
+        repository: sample_repository(),
         runtime: None,
         chunk_size: 4 * 1024 * 1024,
         volumes: vec![r"C:\".to_string()],
         include_file_archive: true,
         include_esp: true,
-        schedule: None,
-    }
-}
-
-fn repository_adapter() -> PbsRepositoryAdapter {
-    if env::var("PBS_RUN_REAL_BACKUP").ok().as_deref() == Some("1") {
-        PbsRepositoryAdapter::live()
-    } else {
-        PbsRepositoryAdapter::default()
+        schedule: Some("daily".to_string()),
     }
 }
 
@@ -144,14 +150,14 @@ fn main() -> Result<()> {
         }
         Command::PlanBackup => {
             let engine = BackupEngine::new(WindowsPlatformAdapter::default(), repository_adapter());
-            let plan = engine.plan(&sample_job())?;
+            let plan = engine.plan(&sample_backup_job())?;
             println!("{}", common::json(&plan)?);
         }
         Command::RunLocal => {
             let mut engine =
                 BackupEngine::new(WindowsPlatformAdapter::default(), repository_adapter());
             let mut sink = NullProgressSink;
-            let result = engine.run(&sample_job(), &mut sink)?;
+            let result = engine.run(&sample_backup_job(), &mut sink)?;
             println!("{}", common::json(&result)?);
         }
         Command::ExportPlan {
@@ -254,7 +260,9 @@ fn export_plan_bundle(snapshot_id: Uuid, target: &Path) -> Result<SnapshotExport
         manifest,
         inventory,
     };
-    bundle.validate()?;
+    bundle
+        .validate()
+        .map_err(|err| AppError::Validation(err.to_string()))?;
     Ok(bundle)
 }
 

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::PlatformError;
+use crate::error::{operation_not_implemented, read_not_implemented, PlatformError};
 use crate::vss::VssVolumeSnapshot;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,16 +66,20 @@ pub struct RawVolumeReader {
 }
 
 impl DiskInventory {
+    /// Discover disks and volumes on the current machine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn discover() -> Result<Self, PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::OperationFailed(
-                "disk discovery is not implemented yet".to_string(),
-            ))
+            operation_not_implemented("disk discovery")
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }
     }
 
+    #[must_use]
     pub fn find_volume(&self, path: &str) -> Option<&Volume> {
         self.volumes.iter().find(|volume| {
             volume.guid_path.eq_ignore_ascii_case(path)
@@ -93,38 +97,48 @@ impl DiskInventory {
 }
 
 impl RawVolumeReader {
+    /// Open a raw reader for the provided volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn open(volume: &Volume) -> Result<Self, PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::ReadFailed(format!(
-                "raw volume reader is not implemented yet for {}",
-                volume.device_path
-            )))
+            read_not_implemented(format!("raw volume reader for {}", volume.device_path))
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }
     }
 
+    /// Open a raw reader for a VSS snapshot volume.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn open_snapshot(snapshot: &VssVolumeSnapshot) -> Result<Self, PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::ReadFailed(format!(
-                "snapshot raw reader is not implemented yet for {}",
+            read_not_implemented(format!(
+                "snapshot raw reader for {}",
                 snapshot.snapshot_device_path
-            )))
+            ))
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }
     }
 
+    #[must_use]
     pub fn len(&self) -> u64 {
         self.logical_len
     }
 
+    /// Read from the raw volume at the requested offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn read_at(&mut self, _offset: u64, _buf: &mut [u8]) -> Result<usize, PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::ReadFailed(format!(
-                "raw reads are not implemented yet for {}",
-                self.source_path
-            )))
+            read_not_implemented(format!("raw reads for {}", self.source_path))
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }

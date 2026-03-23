@@ -1,47 +1,9 @@
+use crate::config::PbsClientConfig;
 use crate::error::{PbsError, Result};
 use crate::protocol::SnapshotId;
 use crate::transport::{NetworkTransportFactory, TransportFactory};
 use crate::writer::BackupSession;
 use std::sync::Arc;
-use std::time::Duration;
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TransferLimits {
-    pub upload_bytes_per_sec: Option<u64>,
-    pub download_bytes_per_sec: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PbsAuth {
-    ApiToken {
-        token_id: String,
-        token_secret: String,
-    },
-    None,
-}
-
-impl PbsAuth {
-    pub fn authorization_header(&self) -> Option<String> {
-        match self {
-            Self::ApiToken {
-                token_id,
-                token_secret,
-            } => Some(format!("PBSAPIToken {token_id}:{token_secret}")),
-            Self::None => None,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PbsClientConfig {
-    pub base_url: String,
-    pub datastore: String,
-    pub namespace: Option<String>,
-    pub auth: PbsAuth,
-    pub fingerprint_sha256: Option<[u8; 32]>,
-    pub timeout: Duration,
-    pub transfer_limits: Option<TransferLimits>,
-}
 
 pub struct PbsClient {
     config: PbsClientConfig,
@@ -49,6 +11,7 @@ pub struct PbsClient {
 }
 
 impl PbsClient {
+    #[must_use]
     pub fn new(config: PbsClientConfig) -> Result<Self> {
         if config.base_url.trim().is_empty() {
             return Err(PbsError::InvalidConfig("base_url must not be empty".into()));
@@ -84,23 +47,13 @@ impl PbsClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::PbsAuth;
     use crate::transport::{SessionRequest, SessionResponse, SessionTransport, TransportFactory};
     use async_trait::async_trait;
     use bytes::Bytes;
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::runtime::Builder as TokioRuntimeBuilder;
-
-    #[test]
-    fn auth_header_formats_api_token() {
-        let auth = PbsAuth::ApiToken {
-            token_id: "root@pam!token".into(),
-            token_secret: "secret".into(),
-        };
-        assert_eq!(
-            auth.authorization_header().as_deref(),
-            Some("PBSAPIToken root@pam!token:secret")
-        );
-    }
 
     struct FakeFactory;
 

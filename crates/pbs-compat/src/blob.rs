@@ -2,6 +2,7 @@ use aes_gcm::aead::{AeadInPlace, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce, Tag};
 use crc32fast::Hasher as Crc32;
 use rand::{rngs::OsRng, RngCore};
+use crate::error::PbsError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -69,7 +70,14 @@ pub enum BlobError {
     Compression,
 }
 
+impl From<BlobError> for PbsError {
+    fn from(err: BlobError) -> Self {
+        Self::Blob(err.to_string())
+    }
+}
+
 impl BlobCodec {
+    #[must_use]
     pub fn new(compression: BlobCompression, encryption: BlobEncryption) -> Self {
         Self {
             compression,
@@ -77,6 +85,11 @@ impl BlobCodec {
         }
     }
 
+    /// Encode raw bytes into a PBS blob.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlobError`] when compression, encryption, or key validation fails.
     pub fn encode(&self, data: &[u8], key: Option<&[u8]>) -> Result<Blob, BlobError> {
         let mut payload = match self.compression {
             BlobCompression::None => data.to_vec(),
@@ -130,6 +143,11 @@ impl BlobCodec {
         })
     }
 
+    /// Decode a PBS blob back into plaintext bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlobError`] when checksum validation, decryption, or decompression fails.
     pub fn decode(&self, blob: &Blob, key: Option<&[u8]>) -> Result<Vec<u8>, BlobError> {
         let mut crc = Crc32::new();
         crc.update(&blob.payload);
@@ -168,6 +186,7 @@ impl BlobCodec {
 }
 
 impl Blob {
+    #[must_use]
     pub fn magic(&self) -> &'static [u8; 8] {
         match self.kind {
             BlobKind::Raw => &UNCOMPRESSED_BLOB_MAGIC_1_0,
@@ -177,6 +196,7 @@ impl Blob {
         }
     }
 
+    #[must_use]
     pub fn header_size(&self) -> usize {
         match self.kind {
             BlobKind::Raw | BlobKind::Compressed => DATA_BLOB_HEADER_LEN,
@@ -186,6 +206,7 @@ impl Blob {
         }
     }
 
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.header_size() + self.payload.len());
         out.extend_from_slice(self.magic());
@@ -200,6 +221,11 @@ impl Blob {
         out
     }
 
+    /// Parse a PBS blob from its on-disk byte representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BlobError`] when the payload is truncated or uses an unknown magic value.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BlobError> {
         if bytes.len() < DATA_BLOB_HEADER_LEN {
             return Err(BlobError::Truncated);

@@ -1,4 +1,4 @@
-use crate::client::PbsClientConfig;
+use crate::config::{PbsClientConfig, TransferLimits};
 use crate::error::{PbsError, Result};
 use crate::protocol::{backup_endpoint, build_url, protocol_name, query_pairs, SnapshotId};
 use crate::tls::build_hyper_tls_config;
@@ -61,14 +61,14 @@ impl TransportFactory for NetworkTransportFactory {
             )
         })?;
 
-        let status = probe_upgrade(
-            &config.base_url,
-            backup_endpoint(),
-            protocol_name(false),
-            &query_pairs(&config.datastore, config.namespace.as_deref(), snapshot),
-            config.auth.authorization_header().as_deref(),
-            fingerprint,
-        )
+        let status = probe_upgrade(UpgradeProbeRequest {
+            base_url: &config.base_url,
+            path: backup_endpoint(),
+            protocol: protocol_name(false),
+            query: &query_pairs(&config.datastore, config.namespace.as_deref(), snapshot),
+            authorization: config.auth.authorization_header().as_deref(),
+            fingerprint_sha256: fingerprint,
+        })
         .await?;
 
         if status.status != 101 {
@@ -194,7 +194,7 @@ struct TransferLimiterSet {
 }
 
 impl TransferLimiterSet {
-    fn from_config(config: &crate::client::TransferLimits) -> Self {
+    fn from_config(config: &TransferLimits) -> Self {
         Self {
             upload: RateLimiter::new(config.upload_bytes_per_sec),
             download: RateLimiter::new(config.download_bytes_per_sec),
@@ -332,38 +332,31 @@ async fn connect_h2_session(
     Ok(sender)
 }
 
-pub async fn probe_upgrade(
-    base_url: &str,
-    path: &str,
-    protocol: &str,
-    query: &[(String, String)],
-    authorization: Option<&str>,
-    fingerprint_sha256: [u8; 32],
-) -> Result<SessionResponse> {
-    let url = build_url(base_url, path, query);
+pub async fn probe_upgrade(request: UpgradeProbeRequest<'_>) -> Result<SessionResponse> {
+    let url = build_url(request.base_url, request.path, request.query);
     let https = HttpsConnectorBuilder::new()
-        .with_tls_config(build_hyper_tls_config(fingerprint_sha256))
+        .with_tls_config(build_hyper_tls_config(request.fingerprint_sha256))
         .https_or_http()
         .enable_http1()
         .build();
     let client: HyperClient<_, Empty<Bytes>> =
         HyperClient::builder(TokioExecutor::new()).build(https);
 
-    let mut request = Request::builder()
+    let mut http_request = Request::builder()
         .method("GET")
         .uri(url)
         .header("User-Agent", "proxmox-backup-client/1.0")
         .header(CONNECTION, HeaderValue::from_static("upgrade"))
         .header(
             UPGRADE,
-            HeaderValue::from_str(protocol)
+            HeaderValue::from_str(request.protocol)
                 .map_err(|err| PbsError::InvalidConfig(format!("invalid protocol name: {err}")))?,
         )
         .body(Empty::<Bytes>::new())
         .map_err(|err| PbsError::Transport(format!("build upgrade request: {err}")))?;
 
-    if let Some(authorization) = authorization {
-        request.headers_mut().insert(
+    if let Some(authorization) = request.authorization {
+        http_request.headers_mut().insert(
             AUTHORIZATION,
             HeaderValue::from_str(authorization)
                 .map_err(|err| PbsError::InvalidConfig(format!("invalid auth header: {err}")))?,
@@ -371,7 +364,7 @@ pub async fn probe_upgrade(
     }
 
     let response = client
-        .request(request)
+        .request(http_request)
         .await
         .map_err(|err| PbsError::Transport(format!("send upgrade request: {err}")))?;
 
@@ -384,4 +377,14 @@ pub async fn probe_upgrade(
         .to_bytes();
 
     Ok(SessionResponse { status, body })
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct UpgradeProbeRequest<'a> {
+    pub base_url: &'a str,
+    pub path: &'a str,
+    pub protocol: &'a str,
+    pub query: &'a [(String, String)],
+    pub authorization: Option<&'a str>,
+    pub fingerprint_sha256: [u8; 32],
 }

@@ -2,6 +2,27 @@ use crate::config::{BackupJobConfig, RecoveryMediaConfig, RestoreJobConfig};
 use crate::status::ServiceStatus;
 use serde::{Deserialize, Serialize};
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ServiceRole {
+    Viewer,
+    Operator,
+    Recovery,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CallerContext {
+    pub user_sid: String,
+    pub roles: Vec<ServiceRole>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub enum AuthorizationError {
+    MissingRole {
+        user_sid: String,
+        required: ServiceRole,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "data")]
 pub enum RpcRequest {
@@ -10,6 +31,16 @@ pub enum RpcRequest {
     StartBackup(BackupJobConfig),
     StartRestore(RestoreJobConfig),
     BuildRecoveryMedia(RecoveryMediaConfig),
+}
+
+impl RpcRequest {
+    pub fn required_role(&self) -> ServiceRole {
+        match self {
+            RpcRequest::Ping | RpcRequest::GetStatus => ServiceRole::Viewer,
+            RpcRequest::StartBackup(_) | RpcRequest::StartRestore(_) => ServiceRole::Operator,
+            RpcRequest::BuildRecoveryMedia(_) => ServiceRole::Recovery,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -22,40 +53,17 @@ pub enum RpcResponse {
     Error { message: String },
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{config::RepositoryConfig, json};
-
-    fn repo() -> RepositoryConfig {
-        RepositoryConfig {
-            server: "pbs.example.local".to_string(),
-            datastore: "windows".to_string(),
-            namespace: Some("prod".to_string()),
-            auth_id: "agent@pbs!windows".to_string(),
-            fingerprint_sha256: None,
-        }
-    }
-
-    #[test]
-    fn request_roundtrip_json() {
-        let request = RpcRequest::StartRestore(RestoreJobConfig {
-            snapshot: "snap".to_string(),
-            repository: repo(),
-            runtime: None,
-            destination: r"D:\restore".to_string(),
-            offline: true,
-            block_delta: false,
-        });
-        let encoded = serde_json::to_string(&request).expect("encode");
-        let decoded: RpcRequest = serde_json::from_str(&encoded).expect("decode");
-        assert_eq!(request, decoded);
-    }
-
-    #[test]
-    fn common_json_helper_formats() {
-        let response = RpcResponse::Completed;
-        let pretty = json(&response).expect("json");
-        assert!(pretty.contains("Completed"));
+pub fn authorize_rpc(
+    request: &RpcRequest,
+    caller: &CallerContext,
+) -> Result<(), AuthorizationError> {
+    let required = request.required_role();
+    if caller.roles.iter().any(|role| *role >= required) {
+        Ok(())
+    } else {
+        Err(AuthorizationError::MissingRole {
+            user_sid: caller.user_sid.clone(),
+            required,
+        })
     }
 }

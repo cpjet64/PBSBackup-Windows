@@ -2,7 +2,7 @@ use std::io::{Cursor, Read};
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::PlatformError;
+use crate::error::{operation_not_implemented, read_not_implemented, PlatformError};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct FileArchiveRequest {
@@ -65,46 +65,62 @@ pub struct FileArchiveWalker {
 }
 
 impl FileArchiveWalker {
+    /// Open a walker rooted at the requested filesystem path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn open(request: FileArchiveRequest) -> Result<Self, PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::OperationFailed(format!(
-                "BackupRead enumeration is not implemented yet for {}",
-                request.root
-            )))
+            operation_not_implemented(format!("BackupRead enumeration for {}", request.root))
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }
     }
 
+    #[must_use]
     pub fn request(&self) -> &FileArchiveRequest {
         &self.request
     }
 
+    /// Advance the archive walker.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn next_entry(&mut self) -> Result<Option<FileEntryMetadata>, PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::OperationFailed(format!(
-                "file archive enumeration is not implemented yet for {}",
+            operation_not_implemented(format!(
+                "file archive enumeration for {}",
                 self.request.root
-            )))
-        } else {
-            Err(PlatformError::UnsupportedPlatform)
-        }
-    }
-
-    pub fn open_primary_stream(
-        &self,
-        path: &str,
-    ) -> Result<Box<dyn FileContentReader>, PlatformError> {
-        if cfg!(windows) {
-            let _ = path;
-            Err(PlatformError::ReadFailed(
-                "primary stream access is not implemented yet".to_string(),
             ))
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }
     }
 
+    /// Open the primary file stream for a path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
+    pub fn open_primary_stream(
+        &self,
+        path: &str,
+    ) -> Result<Box<dyn FileContentReader>, PlatformError> {
+        if cfg!(windows) {
+            let _ = path;
+            read_not_implemented("primary stream access")
+        } else {
+            Err(PlatformError::UnsupportedPlatform)
+        }
+    }
+
+    /// Open a named alternate data stream for a path.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn open_named_stream(
         &self,
         path: &str,
@@ -112,15 +128,14 @@ impl FileArchiveWalker {
     ) -> Result<Box<dyn FileContentReader>, PlatformError> {
         if cfg!(windows) {
             let _ = (path, stream);
-            Err(PlatformError::ReadFailed(
-                "named stream access is not implemented yet".to_string(),
-            ))
+            read_not_implemented("named stream access")
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }
     }
 }
 
+#[must_use]
 pub fn empty_reader() -> Box<dyn FileContentReader> {
     Box::new(Cursor::new(Vec::<u8>::new()))
 }

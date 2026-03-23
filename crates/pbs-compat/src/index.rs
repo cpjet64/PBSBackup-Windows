@@ -1,4 +1,5 @@
 use crate::digest::{checksum_bytes, ChunkDigest};
+use crate::error::PbsError;
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
@@ -51,7 +52,14 @@ pub enum IndexError {
     ChecksumMismatch,
 }
 
+impl From<IndexError> for PbsError {
+    fn from(err: IndexError) -> Self {
+        Self::Index(err.to_string())
+    }
+}
+
 impl FixedIndex {
+    #[must_use]
     pub fn new(size: u64, chunk_size: u64, digests: Vec<ChunkDigest>) -> Self {
         Self {
             uuid: Uuid::new_v4(),
@@ -62,10 +70,12 @@ impl FixedIndex {
         }
     }
 
+    #[must_use]
     pub fn checksum(&self) -> ChunkDigest {
         checksum_bytes(self.digests.iter().map(|digest| digest.to_vec()))
     }
 
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(FIXED_INDEX_HEADER_LEN + self.digests.len() * 32);
         out.extend_from_slice(&FIXED_SIZED_CHUNK_INDEX_1_0);
@@ -81,6 +91,11 @@ impl FixedIndex {
         out
     }
 
+    /// Parse a fixed-size PBS index from bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] when the header is malformed, uses an unexpected magic, or the checksum does not match.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IndexError> {
         if bytes.len() < FIXED_INDEX_HEADER_LEN {
             return Err(IndexError::InvalidHeader);
@@ -136,6 +151,7 @@ impl FixedIndex {
 }
 
 impl DynamicIndex {
+    #[must_use]
     pub fn new(size: u64, entries: Vec<DynamicIndexEntry>) -> Self {
         Self {
             uuid: Uuid::new_v4(),
@@ -145,6 +161,7 @@ impl DynamicIndex {
         }
     }
 
+    #[must_use]
     pub fn checksum(&self) -> ChunkDigest {
         checksum_bytes(self.entries.iter().map(|entry| {
             let mut buf = Vec::with_capacity(40);
@@ -154,6 +171,7 @@ impl DynamicIndex {
         }))
     }
 
+    #[must_use]
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(DYNAMIC_INDEX_HEADER_LEN + self.entries.len() * 40);
         out.extend_from_slice(&DYNAMIC_SIZED_CHUNK_INDEX_1_0);
@@ -168,6 +186,11 @@ impl DynamicIndex {
         out
     }
 
+    /// Parse a dynamic PBS index from bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`IndexError`] when the header is malformed, uses an unexpected magic, or the checksum does not match.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, IndexError> {
         if bytes.len() < DYNAMIC_INDEX_HEADER_LEN {
             return Err(IndexError::InvalidHeader);

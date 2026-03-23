@@ -8,6 +8,7 @@ pub struct FixedChunker {
 }
 
 impl FixedChunker {
+    #[must_use]
     pub fn new(chunk_size: usize) -> Self {
         Self {
             chunk_size,
@@ -15,6 +16,7 @@ impl FixedChunker {
         }
     }
 
+    #[must_use]
     pub fn push(&mut self, input: &[u8]) -> Vec<Bytes> {
         self.buffer.extend_from_slice(input);
         let mut out = Vec::new();
@@ -27,6 +29,7 @@ impl FixedChunker {
         out
     }
 
+    #[must_use]
     pub fn finish(&mut self) -> Option<Bytes> {
         if self.buffer.is_empty() {
             None
@@ -63,6 +66,7 @@ pub struct DynamicChunker {
 }
 
 impl DynamicChunker {
+    #[must_use]
     pub fn new(config: DynamicChunkerConfig) -> Self {
         Self {
             config,
@@ -71,6 +75,7 @@ impl DynamicChunker {
         }
     }
 
+    #[must_use]
     pub fn push(&mut self, input: &[u8]) -> Vec<Bytes> {
         self.buffer.extend_from_slice(input);
         let mut out = Vec::new();
@@ -90,6 +95,7 @@ impl DynamicChunker {
         self.boundary_hint = true;
     }
 
+    #[must_use]
     pub fn finish(&mut self) -> Option<Bytes> {
         if self.buffer.is_empty() {
             None
@@ -109,7 +115,7 @@ impl DynamicChunker {
         }
 
         let upper = self.config.max_size.min(self.buffer.len());
-        let target_mask = self.config.avg_size.saturating_sub(1) as u32;
+        let target_mask = u32::try_from(self.config.avg_size.saturating_sub(1)).unwrap_or(u32::MAX);
 
         for end in self.config.min_size..=upper {
             let window_start = end.saturating_sub(self.config.window_size);

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::PlatformError;
+use crate::error::{operation_not_implemented, PlatformError};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Privilege {
@@ -16,9 +16,8 @@ pub struct PrivilegeGuard {
 impl PrivilegeGuard {
     pub fn enable(privileges: &[Privilege]) -> Result<Self, PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::OperationFailed(
-                "privilege enablement is not implemented yet".to_string(),
-            ))
+            let _ = privileges;
+            operation_not_implemented("privilege enablement")
         } else {
             let _ = privileges;
             Err(PlatformError::UnsupportedPlatform)

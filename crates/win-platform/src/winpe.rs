@@ -4,7 +4,7 @@
 //! only defines the configuration shape and failure boundary.
 use serde::{Deserialize, Serialize};
 
-use crate::error::PlatformError;
+use crate::error::{operation_not_implemented, PlatformError};
 
 /// Describes a WinPE image build request.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -21,9 +21,7 @@ impl WinPeImageBuilder {
     /// Build the WinPE image.
     pub fn build(&self) -> Result<(), PlatformError> {
         if cfg!(windows) {
-            Err(PlatformError::OperationFailed(
-                "WinPE image building is not implemented yet".to_string(),
-            ))
+            operation_not_implemented("WinPE image building")
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }

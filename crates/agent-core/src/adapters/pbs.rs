@@ -1,27 +1,35 @@
-use std::{collections::VecDeque, env, fs, path::PathBuf, sync::Arc, time::Duration};
+use std::{env, fs, sync::Arc, time::Duration};
 
 use bytes::Bytes;
 use common::config::{JobRuntimeConfig, RepositoryConfig};
 use pbs_compat::{
-    parse_fingerprint, BlobCodec, BlobCompression, BlobEncryption, BlobUpload, DynamicIndexEntry,
-    DynamicIndexSpec, FixedIndexSpec, PbsAuth, PbsClient, PbsClientConfig, SnapshotId,
-    TransferLimits,
+    config::{PbsAuth, PbsClientConfig, TransferLimits},
+    index::DynamicIndexEntry,
+    protocol::snapshot_path,
+    tls::parse_fingerprint,
+    writer::{
+        BackupSession as PbsBackupSession, BlobUpload, DynamicIndexSpec, DynamicIndexWriter,
+        FixedIndexSpec, FixedIndexWriter,
+    },
+    BlobCodec, BlobCompression, BlobEncryption, SnapshotId,
+    PbsClient,
 };
 use tokio::runtime::{Builder as TokioRuntimeBuilder, Runtime};
 
 use crate::{
-    cache::SpoolConfig,
+    cache::{CachedArchiveState, SpoolConfig},
     error::BackupError,
     plan::SnapshotIdentity,
     repository::{ArchiveRecord, ArchiveWriter, BackupSession, RepositoryConnector},
 };
 
-pub enum PbsRepositoryAdapter {
+/// Blocking bridge from the engine's synchronous repository trait to the async PBS client.
+pub enum BlockingPbsRepositoryAdapter {
     DryRun,
     Live,
 }
 
-impl PbsRepositoryAdapter {
+impl BlockingPbsRepositoryAdapter {
     pub fn new() -> Self {
         Self::DryRun
     }
@@ -31,13 +39,13 @@ impl PbsRepositoryAdapter {
     }
 }
 
-impl Default for PbsRepositoryAdapter {
+impl Default for BlockingPbsRepositoryAdapter {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl RepositoryConnector for PbsRepositoryAdapter {
+impl RepositoryConnector for BlockingPbsRepositoryAdapter {
     fn open_backup_session(
         &self,
         snapshot: &SnapshotIdentity,
@@ -98,32 +106,32 @@ struct DryRunArchiveWriter {
 struct LiveBackupSession {
     runtime: Arc<Runtime>,
     snapshot: SnapshotIdentity,
-    pbs_session: Option<pbs_compat::BackupSession>,
+    pbs_session: Option<PbsBackupSession>,
     spool: Option<SpoolConfig>,
 }
 
-struct CachedArchiveState {
-    spool: Option<SpoolConfig>,
-    archive_dir: Option<PathBuf>,
-    queued: VecDeque<crate::cache::SpoolChunk>,
-    pending_bytes: u64,
-    next_seq: u64,
-    filename: String,
+struct CachedArchiveCore {
+    runtime: Arc<Runtime>,
+    state: CachedArchiveState,
 }
 
-struct CachedFixedArchiveWriter {
-    runtime: Arc<Runtime>,
-    inner: pbs_compat::FixedIndexWriter,
-    state: CachedArchiveState,
-    image_size: u64,
+enum CachedArchiveWriter {
+    Fixed {
+        core: CachedArchiveCore,
+        inner: FixedIndexWriter,
+        image_size: u64,
+    },
+    Dynamic {
+        core: CachedArchiveCore,
+        inner: DynamicIndexWriter,
+        size: u64,
+        entries: Vec<DynamicIndexEntry>,
+    },
 }
 
-struct CachedDynamicArchiveWriter {
-    runtime: Arc<Runtime>,
-    inner: pbs_compat::DynamicIndexWriter,
-    state: CachedArchiveState,
-    size: u64,
-    entries: Vec<DynamicIndexEntry>,
+enum CachedArchiveKind {
+    Fixed { image_size: u64, chunk_size: u64 },
+    Dynamic { size: u64 },
 }
 
 impl BackupSession for DryRunBackupSession {
@@ -170,13 +178,17 @@ impl BackupSession for DryRunBackupSession {
     }
 
     fn finish(self: Box<Self>) -> Result<String, BackupError> {
-        Ok(format!(
-            "{}/{}/{}",
-            self.snapshot.datastore, self.snapshot.backup_id, self.snapshot.backup_time
+        Ok(snapshot_path(
+            &self.snapshot.datastore,
+            self.snapshot.namespace.as_deref(),
+            &self.snapshot.backup_type,
+            &self.snapshot.backup_id,
+            &self.snapshot.backup_time.to_string(),
         ))
     }
 
     fn abort(self: Box<Self>) -> Result<(), BackupError> {
+        // Local teardown only; PBS has no separate remote abort endpoint in this adapter.
         Ok(())
     }
 }
@@ -203,13 +215,9 @@ impl BackupSession for LiveBackupSession {
         payload: &[u8],
         object_type: pbs_compat::BackupObjectType,
     ) -> Result<ArchiveRecord, BackupError> {
-        let session = self
-            .pbs_session
-            .as_mut()
-            .ok_or_else(|| BackupError::Repository("PBS session already finished".to_string()))?;
-        let record = self
-            .runtime
-            .block_on(async {
+        let runtime = Arc::clone(&self.runtime);
+        let session = self.session_mut()?;
+        let record = runtime.block_on(async {
                 session
                     .upload_blob(BlobUpload {
                         filename: name.to_string(),
@@ -233,36 +241,13 @@ impl BackupSession for LiveBackupSession {
         image_size: u64,
         chunk_size: u64,
     ) -> Result<Box<dyn ArchiveWriter>, BackupError> {
-        let session = self
-            .pbs_session
-            .as_mut()
-            .ok_or_else(|| BackupError::Repository("PBS session already finished".to_string()))?;
-        let inner = self.runtime.block_on(async {
-            session
-                .open_fixed_index(FixedIndexSpec {
-                    filename: name.to_string(),
-                    image_size,
-                    chunk_size,
-                    codec: BlobCodec::new(BlobCompression::None, BlobEncryption::None),
-                    key: None,
-                })
-                .await
-        })?;
-
-        let archive_dir = self
-            .spool
-            .as_ref()
-            .map(|spool| spool.ensure_archive_dir(&self.snapshot, name))
-            .transpose()?;
-
-        let mut writer = CachedFixedArchiveWriter {
-            runtime: Arc::clone(&self.runtime),
-            inner,
-            state: CachedArchiveState::new(self.spool.clone(), archive_dir, name.to_string()),
-            image_size,
-        };
-        writer.state.load_existing_pending()?;
-        Ok(Box::new(writer))
+        self.open_cached_archive_writer(
+            name,
+            CachedArchiveKind::Fixed {
+                image_size,
+                chunk_size,
+            },
+        )
     }
 
     fn open_dynamic_index(
@@ -270,36 +255,7 @@ impl BackupSession for LiveBackupSession {
         name: &str,
         size: u64,
     ) -> Result<Box<dyn ArchiveWriter>, BackupError> {
-        let session = self
-            .pbs_session
-            .as_mut()
-            .ok_or_else(|| BackupError::Repository("PBS session already finished".to_string()))?;
-        let inner = self.runtime.block_on(async {
-            session
-                .open_dynamic_index(DynamicIndexSpec {
-                    filename: name.to_string(),
-                    size,
-                    codec: BlobCodec::new(BlobCompression::None, BlobEncryption::None),
-                    key: None,
-                })
-                .await
-        })?;
-
-        let archive_dir = self
-            .spool
-            .as_ref()
-            .map(|spool| spool.ensure_archive_dir(&self.snapshot, name))
-            .transpose()?;
-
-        let mut writer = CachedDynamicArchiveWriter {
-            runtime: Arc::clone(&self.runtime),
-            inner,
-            state: CachedArchiveState::new(self.spool.clone(), archive_dir, name.to_string()),
-            size,
-            entries: Vec::new(),
-        };
-        writer.state.load_existing_pending()?;
-        Ok(Box::new(writer))
+        self.open_cached_archive_writer(name, CachedArchiveKind::Dynamic { size })
     }
 
     fn finish(mut self: Box<Self>) -> Result<String, BackupError> {
@@ -307,20 +263,23 @@ impl BackupSession for LiveBackupSession {
             .pbs_session
             .take()
             .ok_or_else(|| BackupError::Repository("PBS session already finished".to_string()))?;
+        let snapshot = self.snapshot.clone();
         self.runtime
             .block_on(async { session.finish().await })
             .map(|summary| {
-                format!(
-                    "{}/{}/{}",
-                    self.snapshot.datastore,
-                    summary.snapshot.backup_id,
-                    summary.snapshot.backup_time
+                snapshot_path(
+                    &snapshot.datastore,
+                    snapshot.namespace.as_deref(),
+                    &summary.snapshot.backup_type,
+                    &summary.snapshot.backup_id,
+                    &summary.snapshot.backup_time.to_string(),
                 )
             })
             .map_err(BackupError::from)
     }
 
     fn abort(mut self: Box<Self>) -> Result<(), BackupError> {
+        // Local teardown only; PBS has no separate remote abort endpoint in this adapter.
         if let Some(session) = self.pbs_session.take() {
             self.runtime
                 .block_on(async { session.abort().await })
@@ -330,270 +289,302 @@ impl BackupSession for LiveBackupSession {
     }
 }
 
-impl ArchiveWriter for CachedFixedArchiveWriter {
-    fn write_chunk(&mut self, digest: [u8; 32], payload: &[u8]) -> Result<(), BackupError> {
-        if self.state.spool.is_none() {
-            let result = self.runtime.block_on(async {
-                self.inner
-                    .write_chunk(Bytes::copy_from_slice(payload))
-                    .await
-            })?;
-            if result.digest != digest {
-                return Err(BackupError::Repository(format!(
-                    "cached chunk digest mismatch for {}",
-                    self.state.filename
-                )));
-            }
-        } else {
-            let spool = self
-                .state
-                .spool
-                .clone()
-                .ok_or_else(|| BackupError::Repository("missing archive spool".into()))?;
-            if let Some(max_bytes) = spool.max_bytes {
-                if payload.len() as u64 > max_bytes {
-                    return Err(BackupError::Repository(format!(
-                        "payload for {} exceeds configured spool size",
-                        self.state.filename
-                    )));
-                }
-                while !self.state.queued.is_empty()
-                    && self
-                        .state
-                        .pending_bytes
-                        .saturating_add(payload.len() as u64)
-                        > max_bytes
-                {
-                    self.flush_one()?;
-                }
-            }
-            self.state.stage_chunk(digest, payload, &spool)?;
-        }
-        Ok(())
+impl LiveBackupSession {
+    fn session_mut(&mut self) -> Result<&mut PbsBackupSession, BackupError> {
+        self.pbs_session
+            .as_mut()
+            .ok_or_else(|| BackupError::Repository("PBS session already finished".to_string()))
     }
 
-    fn finish(self: Box<Self>) -> Result<ArchiveRecord, BackupError> {
-        let mut this = self;
-        this.flush_all()?;
-        let CachedFixedArchiveWriter {
-            runtime,
-            inner,
-            state,
-            image_size,
-            ..
-        } = *this;
-        let index = runtime.block_on(async { inner.close().await })?;
-        Ok(ArchiveRecord {
-            filename: state.filename,
-            object_type: pbs_compat::BackupObjectType::Image,
-            logical_size: image_size.max(index.size),
-        })
+    fn open_cached_archive_writer(
+        &mut self,
+        name: &str,
+        kind: CachedArchiveKind,
+    ) -> Result<Box<dyn ArchiveWriter>, BackupError> {
+        let runtime = Arc::clone(&self.runtime);
+        let snapshot = self.snapshot.clone();
+        let spool = self.spool.clone();
+        let session = self.session_mut()?;
+        let archive_name = name.to_string();
+
+        let archive_dir = spool
+            .as_ref()
+            .map(|spool_cfg| spool_cfg.ensure_archive_dir(&snapshot, name))
+            .transpose()?;
+
+        let mut writer = match kind {
+            CachedArchiveKind::Fixed {
+                image_size,
+                chunk_size,
+            } => {
+                let inner = runtime.block_on(async {
+                    session
+                        .open_fixed_index(FixedIndexSpec {
+                            filename: archive_name.clone(),
+                            image_size,
+                            chunk_size,
+                            codec: BlobCodec::new(BlobCompression::None, BlobEncryption::None),
+                            key: None,
+                        })
+                        .await
+                })?;
+                CachedArchiveWriter::Fixed {
+                    core: CachedArchiveCore {
+                        runtime: Arc::clone(&self.runtime),
+                        state: CachedArchiveState::new(
+                            self.spool.clone(),
+                            archive_dir,
+                            archive_name.clone(),
+                        ),
+                    },
+                    inner,
+                    image_size,
+                }
+            }
+            CachedArchiveKind::Dynamic { size } => {
+                let inner = runtime.block_on(async {
+                    session
+                        .open_dynamic_index(DynamicIndexSpec {
+                            filename: archive_name.clone(),
+                            size,
+                            codec: BlobCodec::new(BlobCompression::None, BlobEncryption::None),
+                            key: None,
+                        })
+                        .await
+                })?;
+                CachedArchiveWriter::Dynamic {
+                    core: CachedArchiveCore {
+                        runtime,
+                        state: CachedArchiveState::new(spool, archive_dir, archive_name.clone()),
+                    },
+                    inner,
+                    size,
+                    entries: Vec::new(),
+                }
+            }
+        };
+        writer.core_mut().state.load_existing_pending()?;
+        Ok(Box::new(writer))
     }
 }
 
-impl CachedFixedArchiveWriter {
-    fn flush_one(&mut self) -> Result<(), BackupError> {
-        let chunk = self.state.take_next_chunk()?;
+impl CachedArchiveWriter {
+    fn core_mut(&mut self) -> &mut CachedArchiveCore {
+        match self {
+            Self::Fixed { core, .. } | Self::Dynamic { core, .. } => core,
+        }
+    }
+
+    fn write_chunk_through(
+        core: &CachedArchiveCore,
+        payload: &[u8],
+        write: impl FnOnce(Bytes) -> Result<[u8; 32], BackupError>,
+    ) -> Result<[u8; 32], BackupError> {
+        let _ = core;
+        write(Bytes::copy_from_slice(payload))
+    }
+
+    fn write_or_stage(
+        core: &mut CachedArchiveCore,
+        digest: [u8; 32],
+        payload: &[u8],
+        spool: &SpoolConfig,
+        mut flush: impl FnMut(&mut CachedArchiveCore) -> Result<(), BackupError>,
+    ) -> Result<(), BackupError> {
+        if let Some(max_bytes) = spool.max_bytes {
+            if payload.len() as u64 > max_bytes {
+                return Err(BackupError::Repository(format!(
+                    "payload for {} exceeds configured spool size",
+                    core.state.filename
+                )));
+            }
+            while !core.state.queued.is_empty()
+                && core
+                    .state
+                    .pending_bytes
+                    .saturating_add(payload.len() as u64)
+                    > max_bytes
+            {
+                flush(core)?;
+            }
+        }
+        core.state.stage_chunk(digest, payload, spool)?;
+        Ok(())
+    }
+
+    fn flush_one_fixed(
+        core: &mut CachedArchiveCore,
+        inner: &mut FixedIndexWriter,
+    ) -> Result<(), BackupError> {
+        let chunk = core.state.take_next_chunk()?;
         let payload =
             fs::read(&chunk.path).map_err(|err| BackupError::Repository(err.to_string()))?;
-        let result = self.runtime.block_on(async {
-            self.inner
-                .write_chunk(Bytes::copy_from_slice(&payload))
-                .await
+        let digest = Self::write_chunk_through(core, &payload, |bytes| {
+            core.runtime
+                .block_on(async { inner.write_chunk(bytes).await })
+                .map(|result| result.digest)
+                .map_err(BackupError::from)
         })?;
-        if result.digest != chunk.digest {
+        if digest != chunk.digest {
             return Err(BackupError::Repository(format!(
                 "cached chunk digest mismatch for {}",
-                self.state.filename
+                core.state.filename
             )));
         }
-        if let Some(spool) = &self.state.spool {
+        if let Some(spool) = &core.state.spool {
             spool.remove_chunk_file(&chunk.path)?;
         }
         Ok(())
     }
 
-    fn flush_all(&mut self) -> Result<(), BackupError> {
-        while !self.state.queued.is_empty() {
-            self.flush_one()?;
-        }
-        self.state.clear_archive_dir()
-    }
-}
-
-impl ArchiveWriter for CachedDynamicArchiveWriter {
-    fn write_chunk(&mut self, digest: [u8; 32], payload: &[u8]) -> Result<(), BackupError> {
-        if self.state.spool.is_none() {
-            let result = self.runtime.block_on(async {
-                self.inner
-                    .write_chunk(Bytes::copy_from_slice(payload))
-                    .await
-            })?;
-            if result.digest != digest {
-                return Err(BackupError::Repository(format!(
-                    "cached chunk digest mismatch for {}",
-                    self.state.filename
-                )));
-            }
-            let end_offset = self
-                .entries
-                .last()
-                .map(|entry| entry.offset)
-                .unwrap_or(0)
-                .saturating_add(payload.len() as u64);
-            self.entries.push(DynamicIndexEntry {
-                offset: end_offset,
-                digest,
-            });
-        } else {
-            let spool = self
-                .state
-                .spool
-                .clone()
-                .ok_or_else(|| BackupError::Repository("missing archive spool".into()))?;
-            if let Some(max_bytes) = spool.max_bytes {
-                if payload.len() as u64 > max_bytes {
-                    return Err(BackupError::Repository(format!(
-                        "payload for {} exceeds configured spool size",
-                        self.state.filename
-                    )));
-                }
-                while !self.state.queued.is_empty()
-                    && self
-                        .state
-                        .pending_bytes
-                        .saturating_add(payload.len() as u64)
-                        > max_bytes
-                {
-                    self.flush_one()?;
-                }
-            }
-            self.state.stage_chunk(digest, payload, &spool)?;
-        }
-        Ok(())
-    }
-
-    fn finish(self: Box<Self>) -> Result<ArchiveRecord, BackupError> {
-        let mut this = self;
-        this.flush_all()?;
-        let CachedDynamicArchiveWriter {
-            runtime,
-            inner,
-            state,
-            size,
-            ..
-        } = *this;
-        let index = runtime.block_on(async { inner.close().await })?;
-        Ok(ArchiveRecord {
-            filename: state.filename,
-            object_type: pbs_compat::BackupObjectType::FileArchive,
-            logical_size: size.max(index.size),
-        })
-    }
-}
-
-impl CachedDynamicArchiveWriter {
-    fn flush_one(&mut self) -> Result<(), BackupError> {
-        let chunk = self.state.take_next_chunk()?;
+    fn flush_one_dynamic(
+        core: &mut CachedArchiveCore,
+        inner: &mut DynamicIndexWriter,
+        entries: &mut Vec<DynamicIndexEntry>,
+    ) -> Result<(), BackupError> {
+        let chunk = core.state.take_next_chunk()?;
         let payload =
             fs::read(&chunk.path).map_err(|err| BackupError::Repository(err.to_string()))?;
-        let result = self.runtime.block_on(async {
-            self.inner
-                .write_chunk(Bytes::copy_from_slice(&payload))
-                .await
+        let digest = Self::write_chunk_through(core, &payload, |bytes| {
+            core.runtime
+                .block_on(async { inner.write_chunk(bytes).await })
+                .map(|result| result.digest)
+                .map_err(BackupError::from)
         })?;
-        if result.digest != chunk.digest {
+        if digest != chunk.digest {
             return Err(BackupError::Repository(format!(
                 "cached chunk digest mismatch for {}",
-                self.state.filename
+                core.state.filename
             )));
         }
-        let end_offset = self
-            .entries
+        let end_offset = entries
             .last()
             .map(|entry| entry.offset)
             .unwrap_or(0)
             .saturating_add(payload.len() as u64);
-        self.entries.push(DynamicIndexEntry {
+        entries.push(DynamicIndexEntry {
             offset: end_offset,
             digest: chunk.digest,
         });
-        if let Some(spool) = &self.state.spool {
+        if let Some(spool) = &core.state.spool {
             spool.remove_chunk_file(&chunk.path)?;
         }
         Ok(())
     }
 
-    fn flush_all(&mut self) -> Result<(), BackupError> {
-        while !self.state.queued.is_empty() {
-            self.flush_one()?;
+    fn flush_all_fixed(
+        core: &mut CachedArchiveCore,
+        inner: &mut FixedIndexWriter,
+    ) -> Result<(), BackupError> {
+        while !core.state.queued.is_empty() {
+            Self::flush_one_fixed(core, inner)?;
         }
-        self.state.clear_archive_dir()
+        core.state.clear_archive_dir()
+    }
+
+    fn flush_all_dynamic(
+        core: &mut CachedArchiveCore,
+        inner: &mut DynamicIndexWriter,
+        entries: &mut Vec<DynamicIndexEntry>,
+    ) -> Result<(), BackupError> {
+        while !core.state.queued.is_empty() {
+            Self::flush_one_dynamic(core, inner, entries)?;
+        }
+        core.state.clear_archive_dir()
     }
 }
 
-impl CachedArchiveState {
-    fn new(spool: Option<SpoolConfig>, archive_dir: Option<PathBuf>, filename: String) -> Self {
-        Self {
-            spool,
-            archive_dir,
-            queued: VecDeque::new(),
-            pending_bytes: 0,
-            next_seq: 0,
-            filename,
-        }
-    }
-
-    fn load_existing_pending(&mut self) -> Result<(), BackupError> {
-        if let Some(spool) = &self.spool {
-            if let Some(dir) = &self.archive_dir {
-                for chunk in spool.load_chunks(dir)? {
-                    self.pending_bytes += chunk.len;
-                    self.next_seq = self.next_seq.max(chunk.seq + 1);
-                    self.queued.push_back(chunk);
+impl ArchiveWriter for CachedArchiveWriter {
+    fn write_chunk(&mut self, digest: [u8; 32], payload: &[u8]) -> Result<(), BackupError> {
+        match self {
+            Self::Fixed { core, inner, .. } => {
+                if core.state.spool.is_none() {
+                    let written = Self::write_chunk_through(core, payload, |bytes| {
+                        core.runtime
+                            .block_on(async { inner.write_chunk(bytes).await })
+                            .map(|result| result.digest)
+                            .map_err(BackupError::from)
+                    })?;
+                    if written != digest {
+                        return Err(BackupError::Repository(format!(
+                            "cached chunk digest mismatch for {}",
+                            core.state.filename
+                        )));
+                    }
+                    return Ok(());
                 }
+                let spool = core
+                    .state
+                    .spool
+                    .clone()
+                    .ok_or_else(|| BackupError::Repository("missing archive spool".into()))?;
+                Self::write_or_stage(core, digest, payload, &spool, |core| {
+                    Self::flush_one_fixed(core, inner)
+                })
+            }
+            Self::Dynamic {
+                core,
+                inner,
+                entries,
+                ..
+            } => {
+                if core.state.spool.is_none() {
+                    let written = Self::write_chunk_through(core, payload, |bytes| {
+                        core.runtime
+                            .block_on(async { inner.write_chunk(bytes).await })
+                            .map(|result| result.digest)
+                            .map_err(BackupError::from)
+                    })?;
+                    if written != digest {
+                        return Err(BackupError::Repository(format!(
+                            "cached chunk digest mismatch for {}",
+                            core.state.filename
+                        )));
+                    }
+                    return Ok(());
+                }
+                let spool = core
+                    .state
+                    .spool
+                    .clone()
+                    .ok_or_else(|| BackupError::Repository("missing archive spool".into()))?;
+                Self::write_or_stage(core, digest, payload, &spool, |core| {
+                    Self::flush_one_dynamic(core, inner, entries)
+                })
             }
         }
-        Ok(())
     }
 
-    fn stage_chunk(
-        &mut self,
-        digest: [u8; 32],
-        payload: &[u8],
-        spool: &SpoolConfig,
-    ) -> Result<(), BackupError> {
-        let Some(dir) = self.archive_dir.clone() else {
-            return Ok(());
-        };
-        let path = spool.write_chunk_file(&dir, self.next_seq, payload)?;
-        self.queued.push_back(crate::cache::SpoolChunk {
-            seq: self.next_seq,
-            path,
-            len: payload.len() as u64,
-            digest,
-        });
-        self.pending_bytes += payload.len() as u64;
-        self.next_seq += 1;
-        Ok(())
-    }
-
-    fn take_next_chunk(&mut self) -> Result<crate::cache::SpoolChunk, BackupError> {
-        let chunk = self
-            .queued
-            .pop_front()
-            .ok_or_else(|| BackupError::Repository("no cached chunk available to flush".into()))?;
-        self.pending_bytes = self.pending_bytes.saturating_sub(chunk.len);
-        Ok(chunk)
-    }
-
-    fn clear_archive_dir(&self) -> Result<(), BackupError> {
-        if let Some(dir) = &self.archive_dir {
-            if dir.exists() {
-                fs::remove_dir_all(dir).map_err(|err| BackupError::Repository(err.to_string()))?;
+    fn finish(self: Box<Self>) -> Result<ArchiveRecord, BackupError> {
+        match *self {
+            Self::Fixed {
+                mut core,
+                mut inner,
+                image_size,
+            } => {
+                Self::flush_all_fixed(&mut core, &mut inner)?;
+                let index = core.runtime.block_on(async { inner.close().await })?;
+                Ok(ArchiveRecord {
+                    filename: core.state.filename,
+                    object_type: pbs_compat::BackupObjectType::Image,
+                    logical_size: image_size.max(index.size),
+                })
+            }
+            Self::Dynamic {
+                mut core,
+                mut inner,
+                size,
+                mut entries,
+            } => {
+                Self::flush_all_dynamic(&mut core, &mut inner, &mut entries)?;
+                let index = core.runtime.block_on(async { inner.close().await })?;
+                Ok(ArchiveRecord {
+                    filename: core.state.filename,
+                    object_type: pbs_compat::BackupObjectType::FileArchive,
+                    logical_size: size.max(index.size),
+                })
             }
         }
-        Ok(())
     }
 }
 
@@ -626,11 +617,15 @@ fn pbs_client_config_from_repository(
         .map_err(BackupError::from)?;
 
     let auth = match env::var("PBS_REPOSITORY_TOKEN_SECRET") {
-        Ok(token_secret) => PbsAuth::ApiToken {
-            token_id: repository.auth_id.clone(),
-            token_secret,
+        Ok(auth_value) => PbsAuth::ApiToken {
+            auth_identifier: repository.auth_id.clone(),
+            auth_value,
         },
-        Err(_) => PbsAuth::None,
+        Err(_) => {
+            return Err(BackupError::Planning(
+                "missing PBS_REPOSITORY_TOKEN_SECRET for live PBS access".to_string(),
+            ))
+        }
     };
 
     Ok(PbsClientConfig {
@@ -656,10 +651,11 @@ fn transfer_limits_from_runtime(runtime: Option<&JobRuntimeConfig>) -> Option<Tr
 mod tests {
     use super::*;
     use common::config::RepositoryConfig;
+    use std::env;
 
     #[test]
     fn dry_run_adapter_preserves_behavior() {
-        let adapter = PbsRepositoryAdapter::default();
+        let adapter = BlockingPbsRepositoryAdapter::default();
         let snapshot = SnapshotIdentity {
             datastore: "store".to_string(),
             namespace: None,
@@ -681,6 +677,31 @@ mod tests {
             )
             .expect("dry-run session");
         let result = session.finish().expect("finish");
-        assert_eq!(result, "store/demo/1");
+        assert_eq!(result, "store/host/demo/1");
+    }
+
+    #[test]
+    fn live_repository_requires_token_secret() {
+        let key = "PBS_REPOSITORY_TOKEN_SECRET";
+        let previous = env::var(key).ok();
+        env::remove_var(key);
+
+        let result = pbs_client_config_from_repository(
+            &RepositoryConfig {
+                server: "pbs.example.local".to_string(),
+                datastore: "windows".to_string(),
+                namespace: None,
+                auth_id: "agent@pbs!windows".to_string(),
+                fingerprint_sha256: None,
+            },
+            None,
+        );
+
+        match previous {
+            Some(value) => env::set_var(key, value),
+            None => {}
+        }
+
+        assert!(result.is_err(), "missing token secret should fail closed");
     }
 }

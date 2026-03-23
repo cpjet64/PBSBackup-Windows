@@ -8,3 +8,4 @@ clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 common = { path = "../common" }
+recovery-spec = { path = "../recovery-spec" }

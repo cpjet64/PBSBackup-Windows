@@ -20,8 +20,16 @@ pub fn encode_archive(enumerator: &mut dyn FileEnumerator) -> Result<Vec<u8>, Ba
         let mut payload = Vec::new();
         if matches!(entry.kind, crate::platform::FileEntryKind::File) {
             let mut reader = enumerator.open_primary_stream(&entry.path)?;
-            std::io::copy(&mut reader, &mut payload)
-                .map_err(|err| BackupError::Encode(err.to_string()))?;
+            let mut buf = [0u8; 8 * 1024];
+            loop {
+                let read = reader
+                    .read_chunk(&mut buf)
+                    .map_err(|err| BackupError::Encode(err.to_string()))?;
+                if read == 0 {
+                    break;
+                }
+                payload.extend_from_slice(&buf[..read]);
+            }
         }
 
         let record = WinarRecord {

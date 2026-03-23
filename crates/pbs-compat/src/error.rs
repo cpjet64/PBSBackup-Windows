@@ -1,4 +1,3 @@
-use crate::{BlobError, IndexError};
 use thiserror::Error;
 
 pub type Result<T> = std::result::Result<T, PbsError>;
@@ -15,8 +14,8 @@ pub enum PbsError {
     Transport(String),
     #[error("http error: status {status}, body: {body}")]
     Http { status: u16, body: String },
-    #[error(transparent)]
-    Blob(#[from] BlobError),
-    #[error(transparent)]
-    Index(#[from] IndexError),
+    #[error("blob error: {0}")]
+    Blob(String),
+    #[error("index error: {0}")]
+    Index(String),
 }

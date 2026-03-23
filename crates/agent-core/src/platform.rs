@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::io::Read;
 
 use crate::error::BackupError;
+pub use win_platform::backup_api::{
+    AlternateDataStream, FileContentReader, FileEntryKind, FileEntryMetadata, FileTimestamps,
+};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MachineIdentity {
@@ -57,44 +59,6 @@ pub struct EspCapture {
     pub payload: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FileTimestamps {
-    pub created: Option<i64>,
-    pub accessed: Option<i64>,
-    pub modified: Option<i64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub enum FileEntryKind {
-    File,
-    Directory,
-    Symlink,
-    Junction,
-    Other,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct AlternateDataStream {
-    pub name: String,
-    pub size: u64,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
-pub struct FileEntryMetadata {
-    pub path: String,
-    pub kind: FileEntryKind,
-    pub size: u64,
-    pub timestamps: FileTimestamps,
-    pub attributes: u32,
-    pub security_descriptor: Vec<u8>,
-    pub reparse_tag: Option<u32>,
-    pub reparse_data: Option<Vec<u8>>,
-    pub alternate_streams: Vec<AlternateDataStream>,
-}
-
-pub trait FileContentReader: Read + Send {}
-impl<T: Read + Send> FileContentReader for T {}
-
 pub trait FileEnumerator: Send {
     fn next_entry(&mut self) -> Result<Option<FileEntryMetadata>, BackupError>;
     fn open_primary_stream(&self, path: &str) -> Result<Box<dyn FileContentReader>, BackupError>;
@@ -118,6 +82,9 @@ pub trait PlatformProvider: Send + Sync {
         &self,
         requested_volumes: &[String],
     ) -> Result<PlatformInventory, BackupError>;
+    fn acquire_backup_privileges(&self) -> Result<(), BackupError> {
+        Ok(())
+    }
     fn create_snapshot(
         &self,
         volumes: &[PlatformVolume],

@@ -8,6 +8,7 @@ use crate::protocol::{
     validate_suffix, BackupObjectType, SnapshotId,
 };
 use crate::transport::{SessionRequest, SessionResponse, SessionTransport};
+use crate::ArchiveRecord;
 use bytes::Bytes;
 use http::Method;
 use std::sync::{Arc, Mutex};
@@ -45,46 +46,49 @@ pub struct ChunkWriteResult {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArchiveRecord {
-    pub filename: String,
-    pub object_type: BackupObjectType,
-    pub logical_size: u64,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BackupSummary {
     pub snapshot: SnapshotId,
     pub archives: Vec<ArchiveRecord>,
 }
 
-pub struct BackupSession {
-    snapshot: SnapshotId,
+enum ArchiveWriterState {
+    Fixed { digests: Vec<ChunkDigest> },
+    Dynamic { entries: Vec<DynamicIndexEntry> },
+}
+
+#[derive(Clone)]
+struct ArchiveWriterCore {
     transport: Arc<AsyncMutex<Box<dyn SessionTransport>>>,
     archives: Arc<Mutex<Vec<ArchiveRecord>>>,
+}
+
+pub struct BackupSession {
+    snapshot: SnapshotId,
+    core: ArchiveWriterCore,
 }
 
 pub struct FixedIndexWriter {
-    transport: Arc<AsyncMutex<Box<dyn SessionTransport>>>,
-    archives: Arc<Mutex<Vec<ArchiveRecord>>>,
+    core: ArchiveWriterCore,
     spec: FixedIndexSpec,
     writer_id: u64,
-    digests: Vec<ChunkDigest>,
+    state: ArchiveWriterState,
 }
 
 pub struct DynamicIndexWriter {
-    transport: Arc<AsyncMutex<Box<dyn SessionTransport>>>,
-    archives: Arc<Mutex<Vec<ArchiveRecord>>>,
+    core: ArchiveWriterCore,
     spec: DynamicIndexSpec,
     writer_id: u64,
-    entries: Vec<DynamicIndexEntry>,
+    state: ArchiveWriterState,
 }
 
 impl BackupSession {
     pub(crate) fn new(snapshot: SnapshotId, transport: Box<dyn SessionTransport>) -> Self {
         Self {
             snapshot,
-            transport: Arc::new(AsyncMutex::new(transport)),
-            archives: Arc::new(Mutex::new(Vec::new())),
+            core: ArchiveWriterCore {
+                transport: Arc::new(AsyncMutex::new(transport)),
+                archives: Arc::new(Mutex::new(Vec::new())),
+            },
         }
     }
 
@@ -113,10 +117,7 @@ impl BackupSession {
             object_type: BackupObjectType::Metadata,
             logical_size: upload.data.len() as u64,
         };
-        self.archives
-            .lock()
-            .expect("archives lock")
-            .push(record.clone());
+        self.core.register_archive(record.clone())?;
         Ok(record)
     }
 
@@ -137,11 +138,10 @@ impl BackupSession {
             .await?;
         let writer_id = parse_writer_id(expect_success(response)?)?;
         Ok(FixedIndexWriter {
-            transport: Arc::clone(&self.transport),
-            archives: Arc::clone(&self.archives),
+            core: self.core.clone(),
             spec,
             writer_id,
-            digests: Vec::new(),
+            state: ArchiveWriterState::new_fixed(),
         })
     }
 
@@ -161,11 +161,10 @@ impl BackupSession {
             .await?;
         let writer_id = parse_writer_id(expect_success(response)?)?;
         Ok(DynamicIndexWriter {
-            transport: Arc::clone(&self.transport),
-            archives: Arc::clone(&self.archives),
+            core: self.core.clone(),
             spec,
             writer_id,
-            entries: Vec::new(),
+            state: ArchiveWriterState::new_dynamic(),
         })
     }
 
@@ -183,16 +182,85 @@ impl BackupSession {
 
         Ok(BackupSummary {
             snapshot: self.snapshot,
-            archives: self.archives.lock().expect("archives lock").clone(),
+            archives: self
+                .core
+                .archives
+                .lock()
+                .map_err(|_| PbsError::Protocol("archives lock poisoned".into()))?
+                .clone(),
         })
     }
 
+    /// Drop the local session handle. PBS does not currently expose a separate remote abort RPC.
     pub async fn abort(self) -> Result<()> {
         Ok(())
     }
 
     async fn request(&self, request: SessionRequest) -> Result<SessionResponse> {
+        self.core.request(request).await
+    }
+}
+
+impl ArchiveWriterCore {
+    async fn request(&self, request: SessionRequest) -> Result<SessionResponse> {
         self.transport.lock().await.request(request).await
+    }
+
+    fn register_archive(&self, record: ArchiveRecord) -> Result<()> {
+        self.archives
+            .lock()
+            .map_err(|_| PbsError::Protocol("archives lock poisoned".into()))?
+            .push(record);
+        Ok(())
+    }
+}
+
+impl ArchiveWriterState {
+    fn new_fixed() -> Self {
+        Self::Fixed {
+            digests: Vec::new(),
+        }
+    }
+
+    fn new_dynamic() -> Self {
+        Self::Dynamic {
+            entries: Vec::new(),
+        }
+    }
+
+    fn push_digest(&mut self, digest: ChunkDigest) {
+        match self {
+            Self::Fixed { digests } => digests.push(digest),
+            Self::Dynamic { .. } => {}
+        }
+    }
+
+    fn push_dynamic_entry(&mut self, offset: u64, digest: ChunkDigest) {
+        match self {
+            Self::Fixed { .. } => {}
+            Self::Dynamic { entries } => entries.push(DynamicIndexEntry { offset, digest }),
+        }
+    }
+
+    fn finish_fixed(self, image_size: u64, chunk_size: u64) -> FixedIndex {
+        match self {
+            Self::Fixed { digests } => FixedIndex::new(image_size, chunk_size, digests),
+            Self::Dynamic { .. } => unreachable!("fixed writer used with dynamic state"),
+        }
+    }
+
+    fn finish_dynamic(self, size: u64) -> DynamicIndex {
+        match self {
+            Self::Dynamic { entries } => DynamicIndex::new(size, entries),
+            Self::Fixed { .. } => unreachable!("dynamic writer used with fixed state"),
+        }
+    }
+
+    fn last_dynamic_offset(&self) -> u64 {
+        match self {
+            Self::Fixed { .. } => 0,
+            Self::Dynamic { entries } => entries.last().map(|entry| entry.offset).unwrap_or(0),
+        }
     }
 }
 
@@ -245,7 +313,7 @@ impl FixedIndexWriter {
             })
             .await?;
         expect_success(response)?;
-        self.digests.push(digest);
+        self.state.push_digest(digest);
         Ok(())
     }
 
@@ -261,20 +329,19 @@ impl FixedIndexWriter {
             .await?;
         expect_success(response)?;
 
-        let index = FixedIndex::new(self.spec.image_size, self.spec.chunk_size, self.digests);
-        self.archives
-            .lock()
-            .expect("archives lock")
-            .push(ArchiveRecord {
-                filename: self.spec.filename,
-                object_type: BackupObjectType::Image,
-                logical_size: index.size,
-            });
+        let index = self
+            .state
+            .finish_fixed(self.spec.image_size, self.spec.chunk_size);
+        self.core.register_archive(ArchiveRecord {
+            filename: self.spec.filename,
+            object_type: BackupObjectType::Image,
+            logical_size: index.size,
+        })?;
         Ok(index)
     }
 
     async fn request(&self, request: SessionRequest) -> Result<SessionResponse> {
-        self.transport.lock().await.request(request).await
+        self.core.request(request).await
     }
 }
 
@@ -304,10 +371,8 @@ impl DynamicIndexWriter {
         expect_success(response)?;
 
         let end_offset = self
-            .entries
-            .last()
-            .map(|entry| entry.offset)
-            .unwrap_or(0)
+            .state
+            .last_dynamic_offset()
             .saturating_add(plaintext.len() as u64);
         self.append_known_chunk(end_offset, digest).await?;
         Ok(ChunkWriteResult {
@@ -331,10 +396,7 @@ impl DynamicIndexWriter {
             })
             .await?;
         expect_success(response)?;
-        self.entries.push(DynamicIndexEntry {
-            offset: end_offset,
-            digest,
-        });
+        self.state.push_dynamic_entry(end_offset, digest);
         Ok(())
     }
 
@@ -350,20 +412,17 @@ impl DynamicIndexWriter {
             .await?;
         expect_success(response)?;
 
-        let index = DynamicIndex::new(self.spec.size, self.entries);
-        self.archives
-            .lock()
-            .expect("archives lock")
-            .push(ArchiveRecord {
-                filename: self.spec.filename,
-                object_type: BackupObjectType::FileArchive,
-                logical_size: index.size,
-            });
+        let index = self.state.finish_dynamic(self.spec.size);
+        self.core.register_archive(ArchiveRecord {
+            filename: self.spec.filename,
+            object_type: BackupObjectType::FileArchive,
+            logical_size: index.size,
+        })?;
         Ok(index)
     }
 
     async fn request(&self, request: SessionRequest) -> Result<SessionResponse> {
-        self.transport.lock().await.request(request).await
+        self.core.request(request).await
     }
 }
 

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::PlatformError;
+use crate::error::{operation_not_implemented, PlatformError};
 
 /// Describes the disk layout needed for recovery-media boot wiring.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -24,23 +24,26 @@ pub struct BootManager;
 
 impl BootManager {
     /// Detect the current boot layout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn detect_layout() -> Result<BootLayout, PlatformError> {
         if cfg!(windows) {
-            Ok(BootLayout {
-                efi_partition: None,
-                msr_partition: None,
-                os_partition: None,
-                recovery_partition: None,
-            })
+            operation_not_implemented("boot layout detection")
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }
     }
 
     /// Install a one-shot recovery plan.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PlatformError`] when the platform does not support the operation or when the Windows implementation is still stubbed.
     pub fn install_recovery_plan(_plan: &RecoveryBootPlan) -> Result<(), PlatformError> {
         if cfg!(windows) {
-            Ok(())
+            operation_not_implemented("recovery plan installation")
         } else {
             Err(PlatformError::UnsupportedPlatform)
         }

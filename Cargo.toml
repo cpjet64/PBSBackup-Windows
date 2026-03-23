@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
   "crates/common",
+  "crates/runtime-spec",
+  "crates/recovery-spec",
   "crates/pbs-compat",
   "crates/win-platform",
   "crates/agent-core",

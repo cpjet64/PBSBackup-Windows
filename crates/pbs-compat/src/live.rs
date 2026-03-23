@@ -1,10 +1,10 @@
-use crate::client::{PbsAuth, PbsClientConfig};
+use crate::config::{PbsAuth, PbsClientConfig};
 use crate::protocol::{
     backup_endpoint, build_url, encode_path_segment, protocol_name, query_pairs, reader_endpoint,
     SnapshotId,
 };
 use crate::tls::{build_blocking_client, format_fingerprint, parse_fingerprint};
-use crate::transport::probe_upgrade;
+use crate::transport::{probe_upgrade, UpgradeProbeRequest};
 use anyhow::{anyhow, Context, Result};
 use reqwest::blocking::{Client, RequestBuilder, Response};
 use serde::Deserialize;
@@ -20,8 +20,8 @@ pub struct LivePbsConfig {
     pub datastore: String,
     pub fingerprint_sha256: [u8; 32],
     pub base_url: String,
-    pub token_id: Option<String>,
-    pub token_secret: Option<String>,
+    pub auth_identifier: Option<String>,
+    pub auth_value: Option<String>,
 }
 
 impl LivePbsConfig {
@@ -38,13 +38,13 @@ impl LivePbsConfig {
             host,
             datastore,
             fingerprint_sha256,
-            token_id: env::var("PBS_TEST_TOKEN_ID").ok(),
-            token_secret: env::var("PBS_TEST_TOKEN_SECRET").ok(),
+            auth_identifier: env::var("PBS_TEST_AUTH_IDENTIFIER").ok(),
+            auth_value: env::var("PBS_TEST_AUTH_VALUE").ok(),
         })
     }
 
     pub fn has_auth(&self) -> bool {
-        self.token_id.is_some() && self.token_secret.is_some()
+        self.auth_identifier.is_some() && self.auth_value.is_some()
     }
 
     pub fn repository(&self) -> String {
@@ -52,10 +52,10 @@ impl LivePbsConfig {
     }
 
     pub fn auth(&self) -> PbsAuth {
-        match (&self.token_id, &self.token_secret) {
-            (Some(token_id), Some(token_secret)) => PbsAuth::ApiToken {
-                token_id: token_id.clone(),
-                token_secret: token_secret.clone(),
+        match (&self.auth_identifier, &self.auth_value) {
+            (Some(auth_identifier), Some(auth_value)) => PbsAuth::ApiToken {
+                auth_identifier: auth_identifier.clone(),
+                auth_value: auth_value.clone(),
             },
             _ => PbsAuth::None,
         }
@@ -174,14 +174,14 @@ impl LivePbsClient {
             .build()
             .context("build tokio runtime for upgrade smoke test")?;
         runtime.block_on(async {
-            let response = probe_upgrade(
-                &self.config.base_url,
+            let response = probe_upgrade(UpgradeProbeRequest {
+                base_url: &self.config.base_url,
                 path,
                 protocol,
-                &query_pairs(&self.config.datastore, None, &snapshot),
-                self.config.auth().authorization_header().as_deref(),
-                self.config.fingerprint_sha256,
-            )
+                query: &query_pairs(&self.config.datastore, None, &snapshot),
+                authorization: self.config.auth().authorization_header().as_deref(),
+                fingerprint_sha256: self.config.fingerprint_sha256,
+            })
             .await
             .map_err(|err| anyhow!("{err}"))?;
             Ok(classify_upgrade_probe(

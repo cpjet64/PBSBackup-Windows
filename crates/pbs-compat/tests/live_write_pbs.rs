@@ -2,9 +2,11 @@
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
+use pbs_compat::digest::chunk_digest_plain;
+use pbs_compat::writer::BlobUpload;
 use pbs_compat::{
-    chunk_digest_plain, live_test_guard, BlobCodec, BlobCompression, BlobEncryption, BlobUpload,
-    PbsAuth, PbsClient, PbsClientConfig, SnapshotId,
+    live_test_guard, tls::parse_fingerprint, BlobCodec, BlobCompression, BlobEncryption, PbsAuth,
+    PbsClient, PbsClientConfig, SnapshotId,
 };
 use std::env;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -13,14 +15,14 @@ use tokio::runtime::Builder as TokioRuntimeBuilder;
 fn write_config_from_env() -> Result<PbsClientConfig> {
     let host = env::var("PBS_WRITE_TEST_HOST").context("PBS_WRITE_TEST_HOST is required")?;
     let datastore = env::var("PBS_WRITE_TEST_DATASTORE").unwrap_or_else(|_| "testing".to_string());
-    let fingerprint = pbs_compat::parse_fingerprint(
+    let fingerprint = parse_fingerprint(
         &env::var("PBS_WRITE_TEST_FINGERPRINT")
             .context("PBS_WRITE_TEST_FINGERPRINT is required")?,
     )?;
-    let token_id =
-        env::var("PBS_WRITE_TEST_TOKEN_ID").context("PBS_WRITE_TEST_TOKEN_ID is required")?;
-    let token_secret = env::var("PBS_WRITE_TEST_TOKEN_SECRET")
-        .context("PBS_WRITE_TEST_TOKEN_SECRET is required")?;
+    let auth_identifier = env::var("PBS_WRITE_TEST_AUTH_IDENTIFIER")
+        .context("PBS_WRITE_TEST_AUTH_IDENTIFIER is required")?;
+    let auth_value =
+        env::var("PBS_WRITE_TEST_AUTH_VALUE").context("PBS_WRITE_TEST_AUTH_VALUE is required")?;
     let namespace = env::var("PBS_WRITE_TEST_NAMESPACE").ok();
 
     Ok(PbsClientConfig {
@@ -28,8 +30,8 @@ fn write_config_from_env() -> Result<PbsClientConfig> {
         datastore,
         namespace,
         auth: PbsAuth::ApiToken {
-            token_id,
-            token_secret,
+            auth_identifier,
+            auth_value,
         },
         fingerprint_sha256: Some(fingerprint),
         timeout: Duration::from_secs(20),
